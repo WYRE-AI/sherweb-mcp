@@ -8,6 +8,14 @@
  */
 import { getServerRef } from "./server-ref.js";
 
+export function isElicitationAvailable(): boolean {
+  try {
+    return Boolean(getServerRef()?.getClientCapabilities()?.elicitation);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Ask the user to confirm an action.
  */

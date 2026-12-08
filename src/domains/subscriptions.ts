@@ -24,13 +24,21 @@ import {
   requireString,
 } from "../utils/types.js";
 import { serviceProviderRequest } from "../utils/client.js";
-import { elicitConfirmation } from "../utils/elicitation.js";
+import { elicitConfirmation, isElicitationAvailable } from "../utils/elicitation.js";
+import {
+  CONFIRM_TOKEN_TTL_MS,
+  consumeConfirmToken,
+  issueConfirmToken,
+} from "../utils/confirm-token.js";
 import { logger } from "../utils/logger.js";
 import { findCustomer } from "./customers.js";
 import {
   buildSubscriptionCard,
   SUBSCRIPTION_CARD_META,
 } from "../card.builder.js";
+
+/** Sherweb request tracking IDs are GUIDs; allow only ID-shaped values. */
+const TRACKING_ID_PATTERN = /^[A-Za-z0-9-]+$/;
 
 /** Documented response of a successful amendment submission. */
 interface AmendmentReceipt {
@@ -81,7 +89,7 @@ function getTools(): Tool[] {
     {
       name: "sherweb_subscriptions_change_quantity",
       description:
-        "Change a subscription's quantity (seats/licenses). This affects billing. The change is submitted asynchronously — it returns a tracking ID to poll with sherweb_subscriptions_amendment_status, not a finished result.",
+        "Change a subscription's quantity (seats/licenses). This affects billing. Clients that support MCP elicitation prompt the user for approval; without elicitation the change is cancelled unless the server operator enabled the confirm_token flow, in which case the first call returns a preview and confirm_token without submitting a change. After the user approves, call again with the same customerId, subscriptionId, quantity and confirm_token (valid for 5 minutes and single-use). A submission returns a tracking ID to poll with sherweb_subscriptions_amendment_status.",
       inputSchema: {
         type: "object",
         properties: {
@@ -96,6 +104,10 @@ function getTools(): Tool[] {
           quantity: {
             type: "number",
             description: "The new quantity (number of seats/licenses)",
+          },
+          confirm_token: {
+            type: "string",
+            description: "Single-use token from the preview when MCP elicitation is unavailable and the server enables the confirm_token flow (SHERWEB_QUANTITY_CONFIRM_TOKEN=enabled)",
           },
         },
         required: ["customerId", "subscriptionId", "quantity"],
@@ -118,6 +130,47 @@ function getTools(): Tool[] {
       },
     },
   ];
+}
+
+/**
+ * The two-step confirm_token fallback for clients without MCP elicitation is
+ * off unless the operator sets SHERWEB_QUANTITY_CONFIRM_TOKEN to exactly
+ * "enabled". Read on every call so the flag cannot be cached stale.
+ */
+export function isQuantityConfirmTokenEnabled(): boolean {
+  return process.env.SHERWEB_QUANTITY_CONFIRM_TOKEN === "enabled";
+}
+
+/** Seat increase above which the preview warns, regardless of the ratio. */
+export const LARGE_SEAT_INCREASE = 50;
+
+/**
+ * Informational warnings for the confirm_token preview. They never block the
+ * change; they make a risky amendment stand out before the user approves it.
+ * - newQuantity 0 (removes every seat)
+ * - more than double the current quantity
+ * - an increase of more than LARGE_SEAT_INCREASE seats
+ * - a cut to less than half the current quantity
+ */
+export function quantityChangeWarnings(
+  currentQuantity: number | null,
+  newQuantity: number
+): string[] {
+  const warnings: string[] = [];
+  if (newQuantity === 0) {
+    warnings.push("New quantity is 0: this removes every seat on the subscription.");
+  }
+  if (currentQuantity === null) return warnings;
+  if (currentQuantity > 0 && newQuantity > currentQuantity * 2) {
+    warnings.push(`New quantity ${newQuantity} is more than double the current ${currentQuantity}.`);
+  }
+  if (newQuantity - currentQuantity > LARGE_SEAT_INCREASE) {
+    warnings.push(`New quantity adds more than ${LARGE_SEAT_INCREASE} seats (${currentQuantity} to ${newQuantity}).`);
+  }
+  if (newQuantity > 0 && newQuantity < currentQuantity / 2) {
+    warnings.push(`New quantity ${newQuantity} is less than half the current ${currentQuantity}.`);
+  }
+  return warnings;
 }
 
 /**
@@ -193,13 +246,87 @@ async function handleCall(
         quantity: number;
       };
 
-      // Confirm before making changes
-      const confirmed = await elicitConfirmation(
-        `Are you sure you want to change the quantity of subscription ${subscriptionId} for customer ${customerId} to ${quantity}? This will affect billing.`
-      );
+      // The confirm_token fallback is operator opt-in (SHERWEB_QUANTITY_CONFIRM_TOKEN=enabled).
+      // With it off, or when the client supports elicitation, this is the
+      // #89 fail-closed prompt: anything but an explicit yes cancels.
+      if (isElicitationAvailable() || !isQuantityConfirmTokenEnabled()) {
+        const confirmed = await elicitConfirmation(
+          `Are you sure you want to change the quantity of subscription ${subscriptionId} for customer ${customerId} to ${quantity}? This will affect billing.`
+        );
 
-      if (confirmed === false) {
-        return jsonResult({ cancelled: true, reason: "Cancelled by user." });
+        if (confirmed !== true) {
+          return jsonResult({
+            cancelled: true,
+            reason:
+              confirmed === false
+                ? "Cancelled by user."
+                : "Not confirmed: the confirmation prompt was declined, dismissed, or is not supported by this MCP client. No change was made.",
+          });
+        }
+      } else {
+        if (
+          typeof customerId !== "string" || !customerId.trim() ||
+          typeof subscriptionId !== "string" || !subscriptionId.trim() ||
+          !Number.isInteger(quantity) || quantity < 0
+        ) {
+          return errorResult("Expected non-empty customerId and subscriptionId strings and a non-negative integer quantity.");
+        }
+
+        const fields = { customerId, subscriptionId, quantity };
+        const suppliedToken = args.confirm_token;
+        // Absent, null or an empty string means "no token yet": show the preview.
+        if (suppliedToken === undefined || suppliedToken === null || suppliedToken === "") {
+          const response = await serviceProviderRequest<ItemCollection>(
+            "/billing/subscriptions/details",
+            { params: { customerId } }
+          );
+          const subscription = findByKey(response.items, "id", subscriptionId);
+          if (!subscription) {
+            return errorResult(
+              `Subscription '${subscriptionId}' was not found for customer '${customerId}'. Use sherweb_subscriptions_list to see that customer's subscriptions.`
+            );
+          }
+
+          const customer = await findCustomer(customerId).catch(() => undefined);
+          const customerName = [
+            customer?.displayName, customer?.organizationName,
+            customer?.companyName, customer?.name,
+          ].find((name) => typeof name === "string" && name.trim());
+          const currentQuantity = typeof subscription.quantity === "number"
+            ? subscription.quantity
+            : null;
+          const warnings = quantityChangeWarnings(currentQuantity, quantity);
+          const { token, expiresAt } = issueConfirmToken(fields);
+          return jsonResult({
+            confirmationRequired: true,
+            preview: {
+              customerId,
+              customerName,
+              subscriptionId,
+              productName: typeof subscription.productName === "string"
+                ? subscription.productName
+                : undefined,
+              currentQuantity,
+              newQuantity: quantity,
+            },
+            ...(warnings.length > 0 ? { warnings } : {}),
+            confirm_token: token,
+            expiresAt: new Date(expiresAt).toISOString(),
+            expiresInSeconds: CONFIRM_TOKEN_TTL_MS / 1000,
+            note: "No change has been made. Show this preview to the user and get their explicit approval, then call sherweb_subscriptions_change_quantity again with the same customerId, subscriptionId, quantity and this confirm_token. The token is single-use and expires in 5 minutes.",
+          });
+        }
+
+        const confirmation = consumeConfirmToken(suppliedToken, fields);
+        if (!confirmation.ok) {
+          const reasons = {
+            malformed: "The confirm_token is malformed.",
+            invalid: "The confirm_token does not match this customer, subscription and quantity or was not issued by this server.",
+            expired: "The confirm_token has expired. Request a new preview.",
+            used: "The confirm_token was already used. Request a new preview.",
+          };
+          return jsonResult({ cancelled: true, reason: reasons[confirmation.reason] });
+        }
       }
 
       logger.info("API call: subscriptions.createAmendment", {
@@ -237,13 +364,24 @@ async function handleCall(
     case "sherweb_subscriptions_amendment_status": {
       const trackingId = requireString(args, "trackingId", toolName);
 
+      // Sherweb tracking IDs are GUIDs. Reject anything else before building
+      // the URL: encodeURIComponent leaves "." and ".." intact, and URL
+      // resolution would collapse them onto a parent path.
+      if (!TRACKING_ID_PATTERN.test(trackingId)) {
+        return errorResult(
+          `${toolName}: invalid trackingId '${trackingId}'. Expected the ID returned by sherweb_subscriptions_change_quantity (letters, digits and hyphens only).`
+        );
+      }
+
       logger.info("API call: subscriptions.trackRequest", { trackingId });
 
       // /tracking/{id} is Sherweb's generic request tracker, not a
       // subscription-specific endpoint — it lives under this domain because
       // amendments are currently the only async operation the server submits.
       return jsonResult(
-        await serviceProviderRequest(`/tracking/${trackingId}`)
+        await serviceProviderRequest(
+          `/tracking/${encodeURIComponent(trackingId)}`
+        )
       );
     }
 
