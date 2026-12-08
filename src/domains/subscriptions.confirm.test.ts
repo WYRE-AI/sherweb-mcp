@@ -12,7 +12,7 @@ vi.mock("../utils/client.js", () => ({ serviceProviderRequest, getCredentials })
 vi.mock("./customers.js", () => ({ findCustomer }));
 
 const { __resetConfirmTokensForTests } = await import("../utils/confirm-token.js");
-const { subscriptionsHandler } = await import("./subscriptions.js");
+const { subscriptionsHandler, quantityChangeWarnings } = await import("./subscriptions.js");
 
 const args = { customerId: "c-1", subscriptionId: "s-1", quantity: 5 };
 
@@ -21,7 +21,13 @@ function parse(result: { content: Array<{ type: string; text?: string }> }) {
 }
 
 describe("sherweb_subscriptions_change_quantity confirmation", () => {
+  // Flag on: elicitation clients must still get the #89 prompt.
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   beforeEach(() => {
+    vi.stubEnv("SHERWEB_QUANTITY_CONFIRM_TOKEN", "enabled");
     isElicitationAvailable.mockReturnValue(true);
     elicitConfirmation.mockReset();
     serviceProviderRequest.mockReset();
@@ -80,6 +86,7 @@ describe("subscription quantity confirmation without elicitation", () => {
   const detailsRequest = ["/billing/subscriptions/details", { params: { customerId: "c-1" } }];
 
   beforeEach(() => {
+    vi.stubEnv("SHERWEB_QUANTITY_CONFIRM_TOKEN", "enabled");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     __resetConfirmTokensForTests();
@@ -97,6 +104,7 @@ describe("subscription quantity confirmation without elicitation", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   async function previewToken(): Promise<string> {
@@ -211,10 +219,30 @@ describe("subscription quantity confirmation without elicitation", () => {
     }
   );
 
-  it("rejects a token issued with different credentials", async () => {
-    const confirm_token = await previewToken();
-    getCredentials.mockReturnValue({ ...credentials, subscriptionKey: "key-b" });
-    await expectCancellation({ confirm_token }, "does not match");
+  it.each([{ clientId: "client-b" }, { subscriptionKey: "key-b" }, { clientSecret: "y" }])(
+    "rejects a token issued with different credentials %j",
+    async (changed) => {
+      const confirm_token = await previewToken();
+      getCredentials.mockReturnValue({ ...credentials, ...changed });
+      await expectCancellation({ confirm_token }, "does not match");
+    }
+  );
+
+  it("adds informational warnings to the preview without blocking", async () => {
+    const zero = parse(await changeQuantity({ quantity: 0 }));
+    expect(zero.warnings).toEqual([expect.stringContaining("0")]);
+    expect(typeof zero.confirm_token).toBe("string");
+
+    serviceProviderRequest.mockReset().mockResolvedValueOnce({
+      items: [{ id: "s-1", productName: "Fake Product", quantity: 2 }],
+    }).mockResolvedValue({ subscriptionsAmendmentId: "a-1", trackingId: { requestTrackingId: "t-1" } });
+    const calm = parse(await changeQuantity({ quantity: 3 }));
+    expect(calm.warnings).toBeUndefined();
+
+    const confirm_token = zero.confirm_token;
+    serviceProviderRequest.mockClear();
+    const submitted = parse(await changeQuantity({ quantity: 0, confirm_token }));
+    expect(submitted.subscriptionsAmendmentId).toBe("a-1");
   });
 
   it("rejects changes to the signature or to the encoded nonce", async () => {
@@ -240,6 +268,91 @@ describe("subscription quantity confirmation without elicitation", () => {
     expect(serviceProviderRequest).not.toHaveBeenCalledWith("/billing/subscriptions/amendments", expect.anything());
   });
 
+});
+
+describe("confirm_token flow is off unless SHERWEB_QUANTITY_CONFIRM_TOKEN=enabled", () => {
+  beforeEach(() => {
+    __resetConfirmTokensForTests();
+    isElicitationAvailable.mockReturnValue(false);
+    // No elicitation: the #89 helper reports null (no prompt possible).
+    elicitConfirmation.mockReset().mockResolvedValue(null);
+    getCredentials.mockReturnValue(credentials);
+    findCustomer.mockReset().mockResolvedValue({ name: "Fake Customer" });
+    serviceProviderRequest.mockReset().mockResolvedValue({
+      items: [{ id: "s-1", productName: "Fake Product", quantity: 2 }],
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function expectFailClosed(callArgs: Record<string, unknown>) {
+    const result = await subscriptionsHandler.handleCall("sherweb_subscriptions_change_quantity", callArgs);
+    const body = parse(result);
+
+    expect(body.cancelled).toBe(true);
+    expect(body.confirmationRequired).toBeUndefined();
+    expect(body.confirm_token).toBeUndefined();
+    expect(body.preview).toBeUndefined();
+    expect(serviceProviderRequest).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    ["unset", undefined],
+    ["empty", ""],
+    ["true", "true"],
+    ["1", "1"],
+    ["Enabled (wrong case)", "Enabled"],
+    ["padded", " enabled "],
+  ])("cancels with no preview and no token when the flag is %s", async (_label, value) => {
+    vi.stubEnv("SHERWEB_QUANTITY_CONFIRM_TOKEN", value);
+    if (value === undefined) expect(process.env.SHERWEB_QUANTITY_CONFIRM_TOKEN).toBeUndefined();
+    await expectFailClosed(args);
+  });
+
+  it("ignores a confirm_token when the flag is off", async () => {
+    vi.stubEnv("SHERWEB_QUANTITY_CONFIRM_TOKEN", "enabled");
+    const { confirm_token } = parse(
+      await subscriptionsHandler.handleCall("sherweb_subscriptions_change_quantity", args)
+    );
+    expect(typeof confirm_token).toBe("string");
+    serviceProviderRequest.mockClear();
+
+    vi.stubEnv("SHERWEB_QUANTITY_CONFIRM_TOKEN", "disabled");
+    await expectFailClosed({ ...args, confirm_token });
+  });
+
+  it("returns a preview and a token when the flag is exactly enabled", async () => {
+    vi.stubEnv("SHERWEB_QUANTITY_CONFIRM_TOKEN", "enabled");
+    const body = parse(
+      await subscriptionsHandler.handleCall("sherweb_subscriptions_change_quantity", args)
+    );
+
+    expect(body.confirmationRequired).toBe(true);
+    expect(typeof body.confirm_token).toBe("string");
+    expect(elicitConfirmation).not.toHaveBeenCalled();
+  });
+});
+
+describe("quantity change warnings", () => {
+  it.each([
+    [2, 3, 0],
+    [10, 20, 0],
+    [10, 21, 1],
+    [100, 151, 1],
+    [100, 150, 0],
+    [2, 0, 1],
+    [0, 0, 1],
+    [10, 4, 1],
+    [10, 5, 0],
+    [null, 0, 1],
+    [null, 500, 0],
+    [0, 60, 1],
+    [1, 60, 2],
+  ])("current %s to new %s gives %s warning(s)", (current, next, count) => {
+    expect(quantityChangeWarnings(current, next)).toHaveLength(count);
+  });
 });
 
 describe("sherweb_subscriptions_amendment_status trackingId validation", () => {

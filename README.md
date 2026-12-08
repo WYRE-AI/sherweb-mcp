@@ -27,6 +27,7 @@ Copy [`.env.example`](.env.example) and set the variables below.
 | `MCP_TRANSPORT` | No | `stdio` (default) or `http` |
 | `AUTH_MODE` | No | `gateway` (Docker image and Compose default) or `env`. Gateway mode requires `X-Sherweb-Client-ID`, `X-Sherweb-Client-Secret`, and `X-Sherweb-Subscription-Key` on each `/mcp` request and never falls back to `SHERWEB_*`. `env` uses those variables only after S2S auth succeeds. |
 | `CONDUIT_S2S_SECRET` | Yes for HTTP | Service-to-service secret. The HTTP server logs an error and exits non-zero when this is empty or a known placeholder (`changeme`, `your-s2s-secret`, `placeholder`, `secret`, and similar copied examples). Compose will not start without it. Never commit a real value. Generate one with `openssl rand -hex 32`. |
+| `SHERWEB_QUANTITY_CONFIRM_TOKEN` | No | Off by default. Set to exactly `enabled` to let clients without MCP elicitation change subscription quantities through the two-step preview and `confirm_token` flow. The token does not prove human approval; enable it only behind a human gate such as Conduit's write-tier grant. See [Subscriptions](#subscriptions). |
 | `MCP_ALLOW_INSECURE_DEV` | No | Set to `1` only for local development to start HTTP without `CONDUIT_S2S_SECRET`. The process logs a warning, does not enforce `X-Gateway-S2S`, and binds `127.0.0.1` only. A non-loopback `MCP_HTTP_HOST` (including `0.0.0.0`) is ignored and the override is logged. A placeholder secret is still refused. |
 | `MCP_HTTP_HOST` | No | Bind address when `MCP_TRANSPORT=http` and `CONDUIT_S2S_SECRET` is set. Defaults to `127.0.0.1`. The container image sets `0.0.0.0`. Without a real secret the listener is `127.0.0.1`. |
 | `MCP_HTTP_PORT` | No | HTTP port. Defaults to `8080`. |
@@ -138,20 +139,32 @@ tracking ID, and `sherweb_subscriptions_amendment_status` reports the outcome.
 MCP elicitation, the tool prompts the user and submits the amendment only on an
 explicit yes. Any other outcome cancels the change without calling Sherweb.
 
-Clients without elicitation, including stateless HTTP and gateway clients,
-use two calls. The first reads the subscription and returns a preview and a
-`confirm_token` without submitting an amendment. The optional string parameter
-`confirm_token` is required only on the second call, which must use the exact
-same `customerId`, `subscriptionId`, and `quantity` and the same calling
-credentials. The token expires after 5 minutes and can be used once. Token
-verification and replay tracking are kept in memory per server process. If
-the process restarts or the second call reaches another replica, request a
-new preview.
+Clients without elicitation, including stateless HTTP and gateway clients, get
+`{ cancelled: true }` and nothing is sent to Sherweb. This is the default.
 
-The token proves that the second call matches an earlier preview. The calling
-client or agent must show the preview to the user and obtain their explicit
-approval before making the second call, since the token alone cannot establish
-human approval.
+**Operator opt-in: `SHERWEB_QUANTITY_CONFIRM_TOKEN=enabled`.** Only the exact
+value `enabled` turns on a two-step confirm flow for clients without
+elicitation; it is off when unset or set to anything else. With it on, the first
+call reads the subscription and returns a preview and a `confirm_token` without
+submitting an amendment. The optional string parameter `confirm_token` is
+required only on the second call, which must use the exact same `customerId`,
+`subscriptionId`, and `quantity` and the same calling credentials (client ID,
+subscription key and client secret). The token expires after 5 minutes and can
+be used once. Token verification and replay tracking are kept in memory per
+server process. If the process restarts or the second call reaches another
+replica, request a new preview. Clients with elicitation always get the prompt,
+even when the flag is on.
+
+The preview carries an informational `warnings` array when the new quantity is
+0, more than double the current quantity, more than 50 seats above it, or less
+than half of it. Warnings never block the change.
+
+The token proves that the second call matches an earlier preview from the same
+credentials. It does **not** prove that a human saw or approved the preview: an
+agent or script can make both calls. Enable the flag only where a human gate
+already exists in front of this tool, for example Conduit's write-tier grant
+for Sherweb, and make sure the calling client shows the preview to the user
+before the second call.
 
 ## Interactive Subscription Card (MCP Apps)
 

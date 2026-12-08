@@ -27,7 +27,11 @@ function sign(fields: ConfirmFields, expiresAt: number, nonce: string): Buffer {
   const credentials = getCredentials();
   const scope = credentials
     ? createHash("sha256")
-        .update(`${credentials.clientId}::${credentials.subscriptionKey}`)
+        .update(JSON.stringify([
+          credentials.clientId,
+          credentials.subscriptionKey,
+          credentials.clientSecret ?? "",
+        ]))
         .digest("hex")
     : "";
   const canonical = JSON.stringify([

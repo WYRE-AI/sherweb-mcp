@@ -89,7 +89,7 @@ function getTools(): Tool[] {
     {
       name: "sherweb_subscriptions_change_quantity",
       description:
-        "Change a subscription's quantity (seats/licenses). This affects billing. Clients that support MCP elicitation prompt the user for approval. Otherwise, the first call returns a preview and confirm_token without submitting a change. After the user approves, call again with the same customerId, subscriptionId, quantity and confirm_token (valid for 5 minutes and single-use). A submission returns a tracking ID to poll with sherweb_subscriptions_amendment_status.",
+        "Change a subscription's quantity (seats/licenses). This affects billing. Clients that support MCP elicitation prompt the user for approval; without elicitation the change is cancelled unless the server operator enabled the confirm_token flow, in which case the first call returns a preview and confirm_token without submitting a change. After the user approves, call again with the same customerId, subscriptionId, quantity and confirm_token (valid for 5 minutes and single-use). A submission returns a tracking ID to poll with sherweb_subscriptions_amendment_status.",
       inputSchema: {
         type: "object",
         properties: {
@@ -107,7 +107,7 @@ function getTools(): Tool[] {
           },
           confirm_token: {
             type: "string",
-            description: "Single-use token from the preview when MCP elicitation is unavailable",
+            description: "Single-use token from the preview when MCP elicitation is unavailable and the server enables the confirm_token flow (SHERWEB_QUANTITY_CONFIRM_TOKEN=enabled)",
           },
         },
         required: ["customerId", "subscriptionId", "quantity"],
@@ -130,6 +130,47 @@ function getTools(): Tool[] {
       },
     },
   ];
+}
+
+/**
+ * The two-step confirm_token fallback for clients without MCP elicitation is
+ * off unless the operator sets SHERWEB_QUANTITY_CONFIRM_TOKEN to exactly
+ * "enabled". Read on every call so the flag cannot be cached stale.
+ */
+export function isQuantityConfirmTokenEnabled(): boolean {
+  return process.env.SHERWEB_QUANTITY_CONFIRM_TOKEN === "enabled";
+}
+
+/** Seat increase above which the preview warns, regardless of the ratio. */
+export const LARGE_SEAT_INCREASE = 50;
+
+/**
+ * Informational warnings for the confirm_token preview. They never block the
+ * change; they make a risky amendment stand out before the user approves it.
+ * - newQuantity 0 (removes every seat)
+ * - more than double the current quantity
+ * - an increase of more than LARGE_SEAT_INCREASE seats
+ * - a cut to less than half the current quantity
+ */
+export function quantityChangeWarnings(
+  currentQuantity: number | null,
+  newQuantity: number
+): string[] {
+  const warnings: string[] = [];
+  if (newQuantity === 0) {
+    warnings.push("New quantity is 0: this removes every seat on the subscription.");
+  }
+  if (currentQuantity === null) return warnings;
+  if (currentQuantity > 0 && newQuantity > currentQuantity * 2) {
+    warnings.push(`New quantity ${newQuantity} is more than double the current ${currentQuantity}.`);
+  }
+  if (newQuantity - currentQuantity > LARGE_SEAT_INCREASE) {
+    warnings.push(`New quantity adds more than ${LARGE_SEAT_INCREASE} seats (${currentQuantity} to ${newQuantity}).`);
+  }
+  if (newQuantity > 0 && newQuantity < currentQuantity / 2) {
+    warnings.push(`New quantity ${newQuantity} is less than half the current ${currentQuantity}.`);
+  }
+  return warnings;
 }
 
 /**
@@ -205,7 +246,10 @@ async function handleCall(
         quantity: number;
       };
 
-      if (isElicitationAvailable()) {
+      // The confirm_token fallback is operator opt-in (SHERWEB_QUANTITY_CONFIRM_TOKEN=enabled).
+      // With it off, or when the client supports elicitation, this is the
+      // #89 fail-closed prompt: anything but an explicit yes cancels.
+      if (isElicitationAvailable() || !isQuantityConfirmTokenEnabled()) {
         const confirmed = await elicitConfirmation(
           `Are you sure you want to change the quantity of subscription ${subscriptionId} for customer ${customerId} to ${quantity}? This will affect billing.`
         );
@@ -248,6 +292,10 @@ async function handleCall(
             customer?.displayName, customer?.organizationName,
             customer?.companyName, customer?.name,
           ].find((name) => typeof name === "string" && name.trim());
+          const currentQuantity = typeof subscription.quantity === "number"
+            ? subscription.quantity
+            : null;
+          const warnings = quantityChangeWarnings(currentQuantity, quantity);
           const { token, expiresAt } = issueConfirmToken(fields);
           return jsonResult({
             confirmationRequired: true,
@@ -258,11 +306,10 @@ async function handleCall(
               productName: typeof subscription.productName === "string"
                 ? subscription.productName
                 : undefined,
-              currentQuantity: typeof subscription.quantity === "number"
-                ? subscription.quantity
-                : null,
+              currentQuantity,
               newQuantity: quantity,
             },
+            ...(warnings.length > 0 ? { warnings } : {}),
             confirm_token: token,
             expiresAt: new Date(expiresAt).toISOString(),
             expiresInSeconds: CONFIRM_TOKEN_TTL_MS / 1000,
