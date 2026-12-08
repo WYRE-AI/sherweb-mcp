@@ -27,6 +27,7 @@ import { SHERWEB_AUTH_URL, type SherwebCredentials } from "../utils/types.js";
 // here so these tests exercise the request shape, not the confirmation gate
 // (covered in subscriptions.confirm.test.ts).
 vi.mock("../utils/elicitation.js", () => ({
+  isElicitationAvailable: vi.fn().mockReturnValue(true),
   elicitConfirmation: vi.fn().mockResolvedValue(true),
 }));
 

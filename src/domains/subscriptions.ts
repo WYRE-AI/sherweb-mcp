@@ -24,7 +24,12 @@ import {
   requireString,
 } from "../utils/types.js";
 import { serviceProviderRequest } from "../utils/client.js";
-import { elicitConfirmation } from "../utils/elicitation.js";
+import { elicitConfirmation, isElicitationAvailable } from "../utils/elicitation.js";
+import {
+  CONFIRM_TOKEN_TTL_MS,
+  consumeConfirmToken,
+  issueConfirmToken,
+} from "../utils/confirm-token.js";
 import { logger } from "../utils/logger.js";
 import { findCustomer } from "./customers.js";
 import {
@@ -84,7 +89,7 @@ function getTools(): Tool[] {
     {
       name: "sherweb_subscriptions_change_quantity",
       description:
-        "Change a subscription's quantity (seats/licenses). This affects billing. The change is submitted asynchronously — it returns a tracking ID to poll with sherweb_subscriptions_amendment_status, not a finished result.",
+        "Change a subscription's quantity (seats/licenses). This affects billing. Clients that support MCP elicitation prompt the user for approval. Otherwise, the first call returns a preview and confirm_token without submitting a change. After the user approves, call again with the same customerId, subscriptionId, quantity and confirm_token (valid for 5 minutes and single-use). A submission returns a tracking ID to poll with sherweb_subscriptions_amendment_status.",
       inputSchema: {
         type: "object",
         properties: {
@@ -99,6 +104,10 @@ function getTools(): Tool[] {
           quantity: {
             type: "number",
             description: "The new quantity (number of seats/licenses)",
+          },
+          confirm_token: {
+            type: "string",
+            description: "Single-use token from the preview when MCP elicitation is unavailable",
           },
         },
         required: ["customerId", "subscriptionId", "quantity"],
@@ -196,22 +205,81 @@ async function handleCall(
         quantity: number;
       };
 
-      // Confirm before making changes. Fail closed: the amendment is only
-      // submitted on an explicit human "yes". A decline, a dismissed prompt,
-      // or a client that cannot show confirmation prompts (null) all abort,
-      // because this call changes billing.
-      const confirmed = await elicitConfirmation(
-        `Are you sure you want to change the quantity of subscription ${subscriptionId} for customer ${customerId} to ${quantity}? This will affect billing.`
-      );
+      if (isElicitationAvailable()) {
+        const confirmed = await elicitConfirmation(
+          `Are you sure you want to change the quantity of subscription ${subscriptionId} for customer ${customerId} to ${quantity}? This will affect billing.`
+        );
 
-      if (confirmed !== true) {
-        return jsonResult({
-          cancelled: true,
-          reason:
-            confirmed === false
-              ? "Cancelled by user."
-              : "Not confirmed: the confirmation prompt was declined, dismissed, or is not supported by this MCP client. No change was made.",
-        });
+        if (confirmed !== true) {
+          return jsonResult({
+            cancelled: true,
+            reason:
+              confirmed === false
+                ? "Cancelled by user."
+                : "Not confirmed: the confirmation prompt was declined, dismissed, or is not supported by this MCP client. No change was made.",
+          });
+        }
+      } else {
+        if (
+          typeof customerId !== "string" || !customerId.trim() ||
+          typeof subscriptionId !== "string" || !subscriptionId.trim() ||
+          !Number.isInteger(quantity) || quantity < 0
+        ) {
+          return errorResult("Expected non-empty customerId and subscriptionId strings and a non-negative integer quantity.");
+        }
+
+        const fields = { customerId, subscriptionId, quantity };
+        const suppliedToken = args.confirm_token;
+        // Absent, null or an empty string means "no token yet": show the preview.
+        if (suppliedToken === undefined || suppliedToken === null || suppliedToken === "") {
+          const response = await serviceProviderRequest<ItemCollection>(
+            "/billing/subscriptions/details",
+            { params: { customerId } }
+          );
+          const subscription = findByKey(response.items, "id", subscriptionId);
+          if (!subscription) {
+            return errorResult(
+              `Subscription '${subscriptionId}' was not found for customer '${customerId}'. Use sherweb_subscriptions_list to see that customer's subscriptions.`
+            );
+          }
+
+          const customer = await findCustomer(customerId).catch(() => undefined);
+          const customerName = [
+            customer?.displayName, customer?.organizationName,
+            customer?.companyName, customer?.name,
+          ].find((name) => typeof name === "string" && name.trim());
+          const { token, expiresAt } = issueConfirmToken(fields);
+          return jsonResult({
+            confirmationRequired: true,
+            preview: {
+              customerId,
+              customerName,
+              subscriptionId,
+              productName: typeof subscription.productName === "string"
+                ? subscription.productName
+                : undefined,
+              currentQuantity: typeof subscription.quantity === "number"
+                ? subscription.quantity
+                : null,
+              newQuantity: quantity,
+            },
+            confirm_token: token,
+            expiresAt: new Date(expiresAt).toISOString(),
+            expiresInSeconds: CONFIRM_TOKEN_TTL_MS / 1000,
+            note: "No change has been made. Show this preview to the user and get their explicit approval, then call sherweb_subscriptions_change_quantity again with the same customerId, subscriptionId, quantity and this confirm_token. The token is single-use and expires in 5 minutes.",
+          });
+        }
+
+        const confirmation = consumeConfirmToken(suppliedToken, fields);
+        if (!confirmation.ok) {
+          const reasons = {
+            malformed: "The confirm_token is malformed.",
+            invalid: "The confirm_token does not match this customer, subscription and quantity or was not issued by this server.",
+            expired: "The confirm_token has expired. Request a new preview.",
+            used: "The confirm_token was already used. Request a new preview.",
+          };
+          return jsonResult({ cancelled: true, reason: reasons[confirmation.reason] });
+        }
       }
 
       logger.info("API call: subscriptions.createAmendment", {

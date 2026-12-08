@@ -134,11 +134,24 @@ List a customer's subscriptions, get one subscription's details, and submit
 quantity amendments. Amendments are **asynchronous**: submitting returns a
 tracking ID, and `sherweb_subscriptions_amendment_status` reports the outcome.
 
-`sherweb_subscriptions_change_quantity` changes billing, so it asks the user to
-confirm through MCP elicitation and submits the amendment only on an explicit
-yes. A declined or dismissed prompt, or a client that cannot show confirmation
-prompts (including stateless HTTP/gateway mode), returns `{ cancelled: true }`
-and nothing is sent to Sherweb.
+`sherweb_subscriptions_change_quantity` changes billing. When the client supports
+MCP elicitation, the tool prompts the user and submits the amendment only on an
+explicit yes. Any other outcome cancels the change without calling Sherweb.
+
+Clients without elicitation, including stateless HTTP and gateway clients,
+use two calls. The first reads the subscription and returns a preview and a
+`confirm_token` without submitting an amendment. The optional string parameter
+`confirm_token` is required only on the second call, which must use the exact
+same `customerId`, `subscriptionId`, and `quantity` and the same calling
+credentials. The token expires after 5 minutes and can be used once. Token
+verification and replay tracking are kept in memory per server process. If
+the process restarts or the second call reaches another replica, request a
+new preview.
+
+The token proves that the second call matches an earlier preview. The calling
+client or agent must show the preview to the user and obtain their explicit
+approval before making the second call, since the token alone cannot establish
+human approval.
 
 ## Interactive Subscription Card (MCP Apps)
 
