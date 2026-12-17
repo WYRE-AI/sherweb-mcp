@@ -99,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with unit tests in `src/health.test.ts`, giving the `Test` job a passing
   `vitest run` and covering the new `/health` / `/healthz` behavior.
 
+### Changed
+
+- Release images are now signed with cosign keyless signing (Sigstore, GitHub OIDC), by digest. The release workflow pin moves to `WYRE-AI/reusable-workflows@4c8ca03`, and the caller grants `actions: read` where it was missing. See "Verifying the image" in the README.
+
 ## [0.1.0] - 2026-03-10
 
 ### Added
