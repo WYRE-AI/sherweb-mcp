@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Lazy-loading meta-tools only answer when `LAZY_LOADING=true`.** `ListTools` advertised `sherweb_list_categories`, `sherweb_list_category_tools`, `sherweb_execute_tool` and `sherweb_router` only in lazy mode, but the `CallTool` handler served them unconditionally. With lazy mode off, a client that denied a domain tool by name (for example `sherweb_subscriptions_change_quantity`) could still reach it through `sherweb_execute_tool`. The meta-tools now return `Unknown tool` unless `LAZY_LOADING=true`. In lazy mode `sherweb_execute_tool` still dispatches to any domain tool; there is no server-side deny or tier check there yet.
 
 - Bump vite to 8.4.3 (via lockfile refresh) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).
 - **`sherweb_catalog_list_products` rejects path-like `customerId` values.** The ID was interpolated into `/customer-catalogs/{customerId}` unencoded, so `../customers?x=1` resolved to `/service-provider/v1/customers?x=1` and `../../distributor/...` reached the Distributor API, all on `api.sherweb.com` with the caller's token. `customerId` must now match `[A-Za-z0-9-]+` (Sherweb customer IDs are GUIDs) and is URL-encoded; anything else returns an error before any request is made.
